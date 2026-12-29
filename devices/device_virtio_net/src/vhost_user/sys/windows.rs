@@ -162,7 +162,7 @@ pub(crate) fn start_queue<T: 'static + IntoAsync + TapT>(
     queue: virtio::Queue,
     _mem: GuestMemory,
 ) -> anyhow::Result<()> {
-    if backend.workers.get(idx).is_some() {
+    if backend.workers.get(idx).is_some_and(Option::is_some) {
         warn!("Starting new queue handler without stopping old handler");
         backend.stop_queue(idx)?;
     }
@@ -323,4 +323,18 @@ pub fn start_device(opts: Options) -> anyhow::Result<()> {
     ))
     .context("run_until error")?
     .context("run_handler error")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn empty_worker_slots_do_not_trigger_stop_queue_on_first_start() {
+        let workers: [Option<u8>; 3] = [None, None, None];
+        for idx in 0..3 {
+            assert!(!workers.get(idx).is_some_and(Option::is_some));
+        }
+        let populated: [Option<u8>; 3] = [Some(1), None, None];
+        assert!(populated.get(0).is_some_and(Option::is_some));
+        assert!(!populated.get(1).is_some_and(Option::is_some));
+    }
 }

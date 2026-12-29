@@ -509,7 +509,15 @@ impl<T: EventSource> Worker<T> {
                         }
                     }
                     Token::InputEventsAvailable => match self.event_source.receive_events() {
-                        Err(e) => error!("error receiving events: {}", e),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if msg.contains("232") || msg.contains("pipe is being closed") {
+                                warn!("input event source '{}' closed: {}", self.name, e);
+                                let _ = wait_ctx.delete(&self.event_source);
+                            } else {
+                                error!("error receiving events: {}", e);
+                            }
+                        }
                         Ok(_cnt) => eventq_needs_interrupt |= self.send_events(),
                     },
                     Token::Kill => {
