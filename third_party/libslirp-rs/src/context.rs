@@ -543,6 +543,39 @@ impl<H: CallbackHandler> Context<H> {
         Ok(ret)
     }
 
+    /// Forward a host loopback port to a guest address/port via libslirp.
+    pub fn add_hostfwd(
+        &mut self,
+        is_udp: bool,
+        host_addr: Ipv4Addr,
+        host_port: u16,
+        guest_addr: Ipv4Addr,
+        guest_port: u16,
+    ) -> std::result::Result<(), &'static str> {
+        let h_in = in_addr {
+            s_addr: u32::from_ne_bytes(host_addr.octets()),
+        };
+        let g_in = in_addr {
+            s_addr: u32::from_ne_bytes(guest_addr.octets()),
+        };
+        // SAFETY: `self.slirp` is a valid initialized Slirp instance.
+        let rc = unsafe {
+            libslirp_sys::slirp_add_hostfwd(
+                self.slirp,
+                i32::from(is_udp),
+                h_in,
+                i32::from(host_port),
+                g_in,
+                i32::from(guest_port),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err("slirp_add_hostfwd failed")
+        }
+    }
+
     /// Reads from the guest & injects into Slirp. This method reads until an error is encountered
     /// or io::ErrorKind::WouldBlock is returned by the callback_handler's read_from_guest.
     pub fn handle_guest_input(&mut self) -> Result<()> {

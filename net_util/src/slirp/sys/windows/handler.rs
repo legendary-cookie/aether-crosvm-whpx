@@ -714,28 +714,46 @@ fn create_slirp_context(
 
     let v6_host_addr = Ipv6Addr::new(0xfd13, 0x6246, 0x3218, 0x0001, 0, 0, 0, 2);
     let v6_dns_addr = Ipv6Addr::new(0xfd13, 0x6246, 0x3218, 0x0001, 0, 0, 0, 3);
-    Ok((
-        Context::new(
-            disable_access_to_host,
-            /* IPv4 enabled */
-            true,
-            v4_network_addr,
-            v4_network_mask,
-            host_v4_addr,
-            /* IPv6 enabled */ true,
-            v6_network_addr,
-            /* virtual_network_v6_prefix_len */ 64,
-            /* host_v6_address */ v6_host_addr,
-            /* host_hostname */ None,
-            dhcp_start_addr,
-            dns_addr,
-            /* dns_server_v6_addr */ v6_dns_addr,
-            /* virtual_network_dns_search_domains */ Vec::new(),
-            /* dns_server_domain_name */ None,
-            handler,
-        )?,
-        read_notifier,
-    ))
+    let mut context = Context::new(
+        disable_access_to_host,
+        /* IPv4 enabled */
+        true,
+        v4_network_addr,
+        v4_network_mask,
+        host_v4_addr,
+        /* IPv6 enabled */ true,
+        v6_network_addr,
+        /* virtual_network_v6_prefix_len */ 64,
+        /* host_v6_address */ v6_host_addr,
+        /* host_hostname */ None,
+        dhcp_start_addr,
+        dns_addr,
+        /* dns_server_v6_addr */ v6_dns_addr,
+        /* virtual_network_dns_search_domains */ Vec::new(),
+        /* dns_server_domain_name */ None,
+        handler,
+    )?;
+    if let Ok(port_str) = std::env::var("AETHERDROID_CROSVM_ADB_HOST_PORT") {
+        if let Ok(host_port) = port_str.trim().parse::<u16>() {
+            if host_port >= 1024 {
+                if let Err(e) =
+                    context.add_hostfwd(false, Ipv4Addr::LOCALHOST, host_port, dhcp_start_addr, 5555)
+                {
+                    warn!(
+                        "slirp: failed to forward 127.0.0.1:{} -> {}:5555: {}",
+                        host_port, dhcp_start_addr, e
+                    );
+                } else {
+                    base::info!(
+                        "slirp: forwarding 127.0.0.1:{} -> {}:5555 (ADB)",
+                        host_port,
+                        dhcp_start_addr
+                    );
+                }
+            }
+        }
+    }
+    Ok((context, read_notifier))
 }
 
 #[cfg(test)]
