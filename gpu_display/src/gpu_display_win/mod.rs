@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod aether_shm;
 mod keyboard_input_manager;
 mod math_util;
 mod mouse_input_manager;
@@ -182,7 +183,15 @@ impl DisplayWin {
                     };
 
                     #[cfg(not(feature = "vulkan_display"))]
-                    let host_display = Arc::new(Mutex::new(HostDisplayWrapper::Uninitialized));
+                    let host_display = {
+                        let host_display = Arc::new(Mutex::new(HostDisplayWrapper::Uninitialized));
+                        host_display_sender
+                            .send(Arc::clone(&host_display))
+                            .map_err(|_| {
+                                format_err!("Failed to send host display back to caller.")
+                            })?;
+                        host_display
+                    };
 
                     Surface::new(
                         surface_id,
@@ -309,6 +318,14 @@ impl DisplayT for DisplayWin {
             }
         }
 
+        let (width, height) = display_params.get_virtual_display_size();
+        let shm_producer = aether_shm::AetherShmProducer::from_env(width, height);
+        let shm_staging = if shm_producer.is_some() {
+            vec![0u8; (width as usize).saturating_mul(height as usize).saturating_mul(4)]
+        } else {
+            Vec::new()
+        };
+
         Ok(Box::new(SurfaceWin {
             surface_id,
             wndproc_thread: Rc::downgrade(&self.wndproc_thread),
@@ -317,6 +334,10 @@ impl DisplayT for DisplayWin {
                 GpuDisplayError::Allocate
             })?,
             host_display,
+            width,
+            height,
+            shm_producer,
+            shm_staging,
         }))
     }
 
@@ -414,6 +435,10 @@ pub(crate) struct SurfaceWin {
     close_requested_event: Event,
     #[allow(dead_code)]
     host_display: Arc<Mutex<HostDisplayWrapper>>,
+    width: u32,
+    height: u32,
+    shm_producer: Option<aether_shm::AetherShmProducer>,
+    shm_staging: Vec<u8>,
 }
 
 impl GpuDisplaySurface for SurfaceWin {
@@ -443,6 +468,31 @@ impl GpuDisplaySurface for SurfaceWin {
             {
                 warn!("Failed to post SetMouseMode message: {:?}", e);
             }
+        }
+    }
+
+    fn framebuffer(&mut self) -> Option<crate::GpuDisplayFramebuffer> {
+        if self.shm_producer.is_none() || self.shm_staging.is_empty() {
+            return None;
+        }
+        let stride = self.width.saturating_mul(4);
+        // SAFETY: `self.shm_staging` is owned by `self` and lives for the duration of `&mut self`.
+        let slice = unsafe {
+            base::VolatileSlice::from_raw_parts(self.shm_staging.as_mut_ptr(), self.shm_staging.len())
+        };
+        Some(crate::GpuDisplayFramebuffer::new(slice, stride, 4))
+    }
+
+    fn flip(&mut self) {
+        if let Some(ref mut prod) = self.shm_producer {
+            let stride = self.width.saturating_mul(4);
+            prod.publish_frame(
+                self.width,
+                self.height,
+                stride,
+                aether_shm::AETHER_SHM_FORMAT_BGRA8888,
+                &self.shm_staging,
+            );
         }
     }
 
