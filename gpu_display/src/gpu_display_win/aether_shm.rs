@@ -296,6 +296,17 @@ impl AetherShmProducer {
             }
             return Err(err);
         }
+        if unsafe { win32::GetLastError() } == win32::ERROR_ALREADY_EXISTS {
+            unsafe {
+                win32::CloseHandle(event);
+                win32::UnmapViewOfFile(ptr as *const c_void);
+                win32::CloseHandle(mapping);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "SHM event already exists",
+            ));
+        }
 
         unsafe {
             std::ptr::write_bytes(ptr, 0, AETHER_SHM_HEADER_TOTAL_SIZE);
@@ -322,6 +333,10 @@ impl AetherShmProducer {
             generation,
             next_cursor: 0,
         })
+    }
+
+    pub fn slot_size(&self) -> usize {
+        self.slot_size
     }
 
     pub fn publish_frame(
@@ -430,10 +445,24 @@ mod tests {
         let pid = std::process::id();
         let map = format!("Local\\AetherCrosvmShmTest_{pid}");
         let evt = format!("Local\\AetherCrosvmShmEvtTest_{pid}");
-        let mut prod = AetherShmProducer::create(&map, &evt, 128 * 128 * 4).expect("create");
-        let px = vec![0x7Fu8; 64 * 64 * 4];
-        prod.publish_frame(64, 64, 64 * 4, AETHER_SHM_FORMAT_BGRA8888, &px);
+        let mut prod = AetherShmProducer::create(&map, &evt, 1920 * 1080 * 4).expect("create");
+        // Duplicate mapping name must fail closed with AlreadyExists.
+        assert!(AetherShmProducer::create(&map, &evt, 1920 * 1080 * 4).is_err());
+
+        // Resolution changes on the same producer must succeed without recreating SHM.
+        let px_720 = vec![0x7Fu8; 1280 * 720 * 4];
+        prod.publish_frame(1280, 720, 1280 * 4, AETHER_SHM_FORMAT_BGRA8888, &px_720);
+        let px_1080 = vec![0x33u8; 1920 * 1080 * 4];
+        prod.publish_frame(1920, 1080, 1920 * 4, AETHER_SHM_FORMAT_BGRA8888, &px_1080);
+        let px_port = vec![0x55u8; 720 * 1280 * 4];
+        prod.publish_frame(720, 1280, 720 * 4, AETHER_SHM_FORMAT_BGRA8888, &px_port);
+
+        // Zero / undersized / oversized buffers must be ignored safely.
+        prod.publish_frame(0, 720, 0, AETHER_SHM_FORMAT_BGRA8888, &px_720);
+        prod.publish_frame(1280, 720, 1280 * 4, AETHER_SHM_FORMAT_BGRA8888, &[0u8; 16]);
+        prod.publish_frame(4096, 4096, 4096 * 4, AETHER_SHM_FORMAT_BGRA8888, &px_1080);
+
         let g = unsafe { &*(prod.ptr as *const ShmGlobalHeader) };
-        assert_eq!(g.global_seq.load(Ordering::Acquire), 1);
+        assert_eq!(g.global_seq.load(Ordering::Acquire), 3);
     }
 }

@@ -894,7 +894,30 @@ impl VirtioGpu {
 
         #[cfg(windows)]
         match self.rutabaga.resource_flush(resource_id) {
-            Ok(_) => return Ok(OkNoData),
+            Ok(_) => {
+                if let (Some(nz_id), Some(resource)) =
+                    (NonZeroU32::new(resource_id), self.resources.get_mut(&resource_id))
+                {
+                    let mut shm_warned = false;
+                    for scanout in self.scanouts.values_mut() {
+                        if scanout.resource_id == Some(nz_id) {
+                            if let Err(e) =
+                                scanout.flush(&self.display, resource, &mut self.rutabaga)
+                            {
+                                if !shm_warned {
+                                    base::warn!(
+                                        "gfxstream SHM scanout readback skipped (res={}): {:?}",
+                                        resource_id,
+                                        e
+                                    );
+                                    shm_warned = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(OkNoData);
+            }
             Err(RutabagaError::MagmaGpuError(RutabagaUnsupported)) => {}
             Err(e) => return Err(ErrRutabaga(e)),
         }

@@ -86,6 +86,7 @@ pub struct DisplayWin {
     host_displays: HashMap<u32, Arc<Mutex<HostDisplayWrapper>>>,
     #[allow(dead_code)]
     vulkan_display_create_params: Option<VulkanCreateParams>,
+    shm_producer: Rc<std::cell::RefCell<Option<aether_shm::AetherShmProducer>>>,
 }
 
 impl DisplayWin {
@@ -111,6 +112,7 @@ impl DisplayWin {
             event_device_wait_descriptor_requests: Vec::new(),
             host_displays: HashMap::new(),
             vulkan_display_create_params,
+            shm_producer: Rc::new(std::cell::RefCell::new(None)),
         })
     }
 
@@ -319,11 +321,20 @@ impl DisplayT for DisplayWin {
         }
 
         let (width, height) = display_params.get_virtual_display_size();
-        let shm_producer = aether_shm::AetherShmProducer::from_env(width, height);
-        let shm_staging = if shm_producer.is_some() {
-            vec![0u8; (width as usize).saturating_mul(height as usize).saturating_mul(4)]
-        } else {
-            Vec::new()
+        {
+            let mut shm_guard = self.shm_producer.borrow_mut();
+            if shm_guard.is_none() {
+                *shm_guard = aether_shm::AetherShmProducer::from_env(width, height);
+            }
+        }
+        let needed_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        let shm_staging = match (&*self.shm_producer.borrow(), needed_bytes) {
+            (Some(prod), Some(bytes)) if bytes > 0 && bytes <= prod.slot_size() => {
+                vec![0u8; bytes]
+            }
+            _ => Vec::new(),
         };
 
         Ok(Box::new(SurfaceWin {
@@ -336,7 +347,7 @@ impl DisplayT for DisplayWin {
             host_display,
             width,
             height,
-            shm_producer,
+            shm_producer: Rc::clone(&self.shm_producer),
             shm_staging,
         }))
     }
@@ -437,7 +448,7 @@ pub(crate) struct SurfaceWin {
     host_display: Arc<Mutex<HostDisplayWrapper>>,
     width: u32,
     height: u32,
-    shm_producer: Option<aether_shm::AetherShmProducer>,
+    shm_producer: Rc<std::cell::RefCell<Option<aether_shm::AetherShmProducer>>>,
     shm_staging: Vec<u8>,
 }
 
@@ -472,10 +483,10 @@ impl GpuDisplaySurface for SurfaceWin {
     }
 
     fn framebuffer(&mut self) -> Option<crate::GpuDisplayFramebuffer> {
-        if self.shm_producer.is_none() || self.shm_staging.is_empty() {
+        if self.shm_producer.borrow().is_none() || self.shm_staging.is_empty() {
             return None;
         }
-        let stride = self.width.saturating_mul(4);
+        let stride = self.width.checked_mul(4)?;
         // SAFETY: `self.shm_staging` is owned by `self` and lives for the duration of `&mut self`.
         let slice = unsafe {
             base::VolatileSlice::from_raw_parts(self.shm_staging.as_mut_ptr(), self.shm_staging.len())
@@ -484,15 +495,19 @@ impl GpuDisplaySurface for SurfaceWin {
     }
 
     fn flip(&mut self) {
-        if let Some(ref mut prod) = self.shm_producer {
-            let stride = self.width.saturating_mul(4);
-            prod.publish_frame(
-                self.width,
-                self.height,
-                stride,
-                aether_shm::AETHER_SHM_FORMAT_BGRA8888,
-                &self.shm_staging,
-            );
+        if self.shm_staging.is_empty() {
+            return;
+        }
+        if let Some(ref mut prod) = *self.shm_producer.borrow_mut() {
+            if let Some(stride) = self.width.checked_mul(4) {
+                prod.publish_frame(
+                    self.width,
+                    self.height,
+                    stride,
+                    aether_shm::AETHER_SHM_FORMAT_BGRA8888,
+                    &self.shm_staging,
+                );
+            }
         }
     }
 
