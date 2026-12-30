@@ -30,6 +30,22 @@ pub const AETHER_SHM_MAX_SLOT_SIZE: usize = 3840 * 2160 * 4;
 #[allow(dead_code)]
 pub const AETHER_SHM_FORMAT_RGBA8888: u32 = 1;
 pub const AETHER_SHM_FORMAT_BGRA8888: u32 = 2;
+pub const AETHER_SHM_SLOT_FLAG_DIRTY_RECT: u32 = 1 << 0;
+
+#[inline]
+pub const fn pack_dirty_rect(x: u16, y: u16, w: u16, h: u16) -> u64 {
+    (x as u64) | ((y as u64) << 16) | ((w as u64) << 32) | ((h as u64) << 48)
+}
+
+#[inline]
+pub const fn unpack_dirty_rect(v: u64) -> (u16, u16, u16, u16) {
+    (
+        (v & 0xFFFF) as u16,
+        ((v >> 16) & 0xFFFF) as u16,
+        ((v >> 32) & 0xFFFF) as u16,
+        ((v >> 48) & 0xFFFF) as u16,
+    )
+}
 
 #[repr(C)]
 struct ShmGlobalHeader {
@@ -347,6 +363,18 @@ impl AetherShmProducer {
         format: u32,
         pixels: &[u8],
     ) {
+        self.publish_frame_dirty(width, height, stride, format, pixels, None);
+    }
+
+    pub fn publish_frame_dirty(
+        &mut self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+        pixels: &[u8],
+        dirty_rect: Option<(u16, u16, u16, u16)>,
+    ) {
         let needed = (stride as usize).saturating_mul(height as usize);
         if width == 0 || height == 0 || needed == 0 || needed > self.slot_size || pixels.len() < needed {
             return;
@@ -396,7 +424,18 @@ impl AetherShmProducer {
         slot.height.store(height, Ordering::Relaxed);
         slot.stride.store(stride, Ordering::Relaxed);
         slot.format.store(format, Ordering::Relaxed);
-        slot.flags.store(0, Ordering::Relaxed);
+        if let Some((dx, dy, dw, dh)) = dirty_rect.filter(|&(dx, dy, dw, dh)| {
+            dw > 0
+                && dh > 0
+                && (dx as u32).saturating_add(dw as u32) <= width
+                && (dy as u32).saturating_add(dh as u32) <= height
+        }) {
+            slot.flags.store(AETHER_SHM_SLOT_FLAG_DIRTY_RECT, Ordering::Relaxed);
+            slot.reserved.store(pack_dirty_rect(dx, dy, dw, dh), Ordering::Relaxed);
+        } else {
+            slot.flags.store(0, Ordering::Relaxed);
+            slot.reserved.store(0, Ordering::Relaxed);
+        }
         slot.timestamp_us.store(win32::qpc_now_us(), Ordering::Relaxed);
         slot.generation.store(self.generation, Ordering::Relaxed);
         slot.pub_global_seq.store(next_global_seq, Ordering::Relaxed);
