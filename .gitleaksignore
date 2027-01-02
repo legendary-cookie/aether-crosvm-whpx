@@ -1,0 +1,2 @@
+# Upstream ChromiumOS local test-VM fixture SSH key (crosvm@localhost, unreferenced by AetherDroid).
+tools/impl/testvm/id_rsa:private-key:1
