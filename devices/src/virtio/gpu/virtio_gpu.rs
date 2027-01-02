@@ -895,23 +895,42 @@ impl VirtioGpu {
         #[cfg(windows)]
         match self.rutabaga.resource_flush(resource_id) {
             Ok(_) => {
-                if let (Some(nz_id), Some(resource)) =
-                    (NonZeroU32::new(resource_id), self.resources.get_mut(&resource_id))
-                {
-                    let mut shm_warned = false;
+                use std::sync::atomic::AtomicBool;
+                use std::sync::atomic::Ordering;
+                static SHM_READBACK_WARNED: AtomicBool = AtomicBool::new(false);
+
+                let resource = self
+                    .resources
+                    .get_mut(&resource_id)
+                    .ok_or(ErrInvalidResourceId)?;
+                if let Some(nz_id) = NonZeroU32::new(resource_id) {
                     for scanout in self.scanouts.values_mut() {
                         if scanout.resource_id == Some(nz_id) {
                             if let Err(e) =
                                 scanout.flush(&self.display, resource, &mut self.rutabaga)
                             {
-                                if !shm_warned {
+                                if !SHM_READBACK_WARNED.swap(true, Ordering::Relaxed) {
                                     base::warn!(
-                                        "gfxstream SHM scanout readback skipped (res={}): {:?}",
+                                        "gfxstream SHM scanout readback skipped (res={}, further warnings suppressed): {:?}",
                                         resource_id,
                                         e
                                     );
-                                    shm_warned = true;
                                 }
+                            }
+                        }
+                    }
+                    if self.cursor_scanout.resource_id == Some(nz_id) {
+                        if let Err(e) = self.cursor_scanout.flush(
+                            &self.display,
+                            resource,
+                            &mut self.rutabaga,
+                        ) {
+                            if !SHM_READBACK_WARNED.swap(true, Ordering::Relaxed) {
+                                base::warn!(
+                                    "gfxstream cursor scanout flush skipped (res={}, further warnings suppressed): {:?}",
+                                    resource_id,
+                                    e
+                                );
                             }
                         }
                     }

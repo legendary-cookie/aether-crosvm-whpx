@@ -14,9 +14,16 @@ use std::sync::atomic::fence;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use base::error;
 use base::info;
+use base::warn;
+
+/// Stale SHM reader pin timeout: a 4K memcpy takes <20ms, so a pin held >250ms
+/// indicates a crashed/killed consumer process and is safely reclaimed via seqlock bump.
+const AETHER_SHM_STALE_PIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub const AETHER_SHM_MAGIC: u32 = 0x4145_4642; // 'AEFB'
 pub const AETHER_SHM_VERSION: u32 = 2;
@@ -216,6 +223,8 @@ pub struct AetherShmProducer {
     num_slots: u32,
     generation: u64,
     next_cursor: usize,
+    stale_pin_since: [Option<Instant>; AETHER_SHM_NUM_SLOTS as usize],
+    force_full: bool,
 }
 
 unsafe impl Send for AetherShmProducer {}
@@ -231,8 +240,8 @@ impl AetherShmProducer {
         match Self::create(&map_name, &evt_name, slot_size) {
             Ok(p) => {
                 info!(
-                    "AetherShmProducer attached: map={} evt={} slot_size={}",
-                    map_name, evt_name, slot_size
+                    "AetherShmProducer attached (names redacted; slot_size={})",
+                    slot_size
                 );
                 Some(p)
             }
@@ -331,7 +340,8 @@ impl AetherShmProducer {
         let generation = win32::qpc_now_us().max(1);
         let pid = unsafe { win32::GetCurrentProcessId() };
         let g = unsafe { &*(ptr as *const ShmGlobalHeader) };
-        g.magic.store(AETHER_SHM_MAGIC, Ordering::Relaxed);
+        // Populate all header fields Relaxed before publishing `magic` with Release so
+        // concurrent readers opening the section never observe half-initialized fields.
         g.version.store(AETHER_SHM_VERSION, Ordering::Relaxed);
         g.num_slots.store(num_slots, Ordering::Relaxed);
         g.slot_size.store(slot_size as u32, Ordering::Relaxed);
@@ -339,7 +349,9 @@ impl AetherShmProducer {
         g.global_seq.store(0, Ordering::Relaxed);
         g.active_slot.store(0, Ordering::Relaxed);
         g.producer_pid.store(pid, Ordering::Relaxed);
-        g.shutdown_flag.store(0, Ordering::Release);
+        g.shutdown_flag.store(0, Ordering::Relaxed);
+        g.flags.store(0, Ordering::Relaxed);
+        g.magic.store(AETHER_SHM_MAGIC, Ordering::Release);
 
         Ok(Self {
             mapping,
@@ -349,6 +361,8 @@ impl AetherShmProducer {
             num_slots,
             generation,
             next_cursor: 0,
+            stale_pin_since: [None; AETHER_SHM_NUM_SLOTS as usize],
+            force_full: false,
         })
     }
 
@@ -376,29 +390,75 @@ impl AetherShmProducer {
         pixels: &[u8],
         dirty_rect: Option<(u16, u16, u16, u16)>,
     ) {
-        let needed = (stride as usize).saturating_mul(height as usize);
-        if width == 0 || height == 0 || needed == 0 || needed > self.slot_size || pixels.len() < needed {
+        let min_stride = width.checked_mul(4);
+        let needed = (stride as usize).checked_mul(height as usize);
+        let valid_format =
+            format == AETHER_SHM_FORMAT_RGBA8888 || format == AETHER_SHM_FORMAT_BGRA8888;
+        let Some(min_stride) = min_stride else {
+            self.force_full = true;
+            return;
+        };
+        let Some(needed) = needed else {
+            self.force_full = true;
+            return;
+        };
+        if !valid_format
+            || width == 0
+            || height == 0
+            || stride < min_stride
+            || needed == 0
+            || needed > self.slot_size
+            || pixels.len() < needed
+        {
+            self.force_full = true;
             return;
         }
         let g = unsafe { &*(self.ptr as *const ShmGlobalHeader) };
         let active = g.active_slot.load(Ordering::Relaxed) as usize;
+        let has_published = g.global_seq.load(Ordering::Relaxed) > 0;
         let n = self.num_slots as usize;
+        let now = Instant::now();
         let mut chosen = None;
         for step in 0..n {
             let idx = (self.next_cursor + step) % n;
-            if idx == active && n > 1 {
+            if has_published && idx == active && n > 1 {
                 continue;
             }
             let slot = unsafe {
                 &*(self.ptr.add(AETHER_SHM_GLOBAL_HEADER_SIZE + idx * AETHER_SHM_SLOT_HEADER_SIZE)
                     as *const ShmSlotHeader)
             };
-            if slot.readers.load(Ordering::Acquire) == 0 {
+            let readers = slot.readers.load(Ordering::Acquire);
+            if readers == 0 {
+                self.stale_pin_since[idx] = None;
+                chosen = Some(idx);
+                break;
+            }
+            let first_seen = *self.stale_pin_since[idx].get_or_insert(now);
+            if now.saturating_duration_since(first_seen) >= AETHER_SHM_STALE_PIN_TIMEOUT
+                && slot
+                    .readers
+                    .compare_exchange(readers, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let cur_seq = slot.slot_seq.load(Ordering::Relaxed);
+                let bumped = if (cur_seq & 1) == 0 {
+                    cur_seq.wrapping_add(2)
+                } else {
+                    cur_seq.wrapping_add(1)
+                };
+                slot.slot_seq.store(bumped, Ordering::Release);
+                self.stale_pin_since[idx] = None;
+                warn!(
+                    "AetherShmProducer reclaimed stale reader pin on slot {} (leaked readers={})",
+                    idx, readers
+                );
                 chosen = Some(idx);
                 break;
             }
         }
         let Some(slot_idx) = chosen else {
+            self.force_full = true;
             return;
         };
         self.next_cursor = (slot_idx + 1) % n;
@@ -414,7 +474,15 @@ impl AetherShmProducer {
         } else {
             prev_seq.wrapping_add(2)
         };
-        slot.slot_seq.store(odd_seq, Ordering::Release);
+        // Dekker seqlock handshake: store odd seq, SeqCst fence (orders both prior/subsequent
+        // stores and pairs with reader's fetch_add + SeqCst fence), then re-check readers == 0.
+        slot.slot_seq.store(odd_seq, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        if slot.readers.load(Ordering::Acquire) != 0 {
+            slot.slot_seq.store(odd_seq.wrapping_add(1), Ordering::Release);
+            self.force_full = true;
+            return;
+        }
 
         let dst_off = AETHER_SHM_HEADER_TOTAL_SIZE + slot_idx * self.slot_size;
         unsafe {
@@ -425,7 +493,8 @@ impl AetherShmProducer {
         slot.height.store(height, Ordering::Relaxed);
         slot.stride.store(stride, Ordering::Relaxed);
         slot.format.store(format, Ordering::Relaxed);
-        if let Some((dx, dy, dw, dh)) = dirty_rect.filter(|&(dx, dy, dw, dh)| {
+        let effective_dirty = if self.force_full { None } else { dirty_rect };
+        if let Some((dx, dy, dw, dh)) = effective_dirty.filter(|&(dx, dy, dw, dh)| {
             dw > 0
                 && dh > 0
                 && (dx as u32).saturating_add(dw as u32) <= width
@@ -445,6 +514,7 @@ impl AetherShmProducer {
         slot.slot_seq.store(odd_seq.wrapping_add(1), Ordering::Release);
         g.active_slot.store(slot_idx as u32, Ordering::Release);
         g.global_seq.store(next_global_seq, Ordering::Release);
+        self.force_full = false;
         unsafe {
             win32::SetEvent(self.event);
         }
@@ -750,5 +820,69 @@ mod tests {
 
         let g = unsafe { &*(prod.ptr as *const ShmGlobalHeader) };
         assert_eq!(g.global_seq.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn reclaims_stale_reader_pins_and_forces_full_after_drop() {
+        let pid = std::process::id();
+        let map = format!("Local\\AetherCrosvmShmTestStalePinMap_{pid}");
+        let evt = format!("Local\\AetherCrosvmShmTestStalePinEvt_{pid}");
+        let mut prod = AetherShmProducer::create(&map, &evt, 64 * 64 * 4).expect("create");
+        let px = vec![0xAAu8; 64 * 64 * 4];
+
+        // Publish frame 1 normally.
+        prod.publish_frame(64, 64, 64 * 4, AETHER_SHM_FORMAT_BGRA8888, &px);
+        let g = unsafe { &*(prod.ptr as *const ShmGlobalHeader) };
+        assert_eq!(g.global_seq.load(Ordering::Acquire), 1);
+
+        // Simulate 3 crashed readers pinning every non-active slot permanently.
+        let active = g.active_slot.load(Ordering::Acquire) as usize;
+        for idx in 0..(AETHER_SHM_NUM_SLOTS as usize) {
+            if idx != active {
+                let slot = unsafe {
+                    &*(prod
+                        .ptr
+                        .add(AETHER_SHM_GLOBAL_HEADER_SIZE + idx * AETHER_SHM_SLOT_HEADER_SIZE)
+                        as *const ShmSlotHeader)
+                };
+                slot.readers.store(1, Ordering::Release);
+            }
+        }
+
+        // Immediate publish drops cleanly and sets `force_full = true`.
+        prod.publish_frame_dirty(
+            64,
+            64,
+            64 * 4,
+            AETHER_SHM_FORMAT_BGRA8888,
+            &px,
+            Some((0, 0, 16, 16)),
+        );
+        assert_eq!(g.global_seq.load(Ordering::Acquire), 1);
+        assert!(prod.force_full);
+
+        // After stale-pin timeout (>250ms), producer must reclaim a leaked pin and emit a
+        // full frame (`flags == 0`) rather than chaining a stale dirty rect.
+        std::thread::sleep(Duration::from_millis(280));
+        prod.publish_frame_dirty(
+            64,
+            64,
+            64 * 4,
+            AETHER_SHM_FORMAT_BGRA8888,
+            &px,
+            Some((4, 4, 16, 16)),
+        );
+        assert_eq!(g.global_seq.load(Ordering::Acquire), 2);
+        assert!(!prod.force_full);
+        let (_, slot) = active_slot_header(&prod);
+        assert_eq!(slot.flags.load(Ordering::Acquire), 0);
+        assert_eq!(slot.reserved.load(Ordering::Acquire), 0);
+
+        // Invalid format / undersized stride must also be rejected and force next frame full.
+        prod.publish_frame_dirty(64, 64, 64 * 4, 99, &px, Some((0, 0, 8, 8)));
+        assert_eq!(g.global_seq.load(Ordering::Acquire), 2);
+        assert!(prod.force_full);
+        prod.publish_frame_dirty(64, 64, 32, AETHER_SHM_FORMAT_BGRA8888, &px, Some((0, 0, 8, 8)));
+        assert_eq!(g.global_seq.load(Ordering::Acquire), 2);
     }
 }
